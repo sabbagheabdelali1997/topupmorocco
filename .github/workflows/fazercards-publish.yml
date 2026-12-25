@@ -117,7 +117,18 @@ jobs:
                   matches = [item["price_usd"] for item in rows if str(item["months"]) == offer]
               else:
                   path, collection, id_field, category_param = SOURCES[kind]
-                  rows = request(path, category, category_param)[collection]
+                  try:
+                      rows = request(path, category, category_param)[collection]
+                  except ValueError as exc:
+                      # This specific GTA V catalog returned HTTP 404 in report #105.
+                      # Retain its repository price until the supplier restores it.
+                      if (kind, category, offer) == (
+                          "game_keys",
+                          "grand_theft_auto_v_global",
+                          "grand_theft_auto_v_enhanced_great_white_shark_card",
+                      ) and str(exc) == "HTTP 404":
+                          raise SupplierOfferMissing("GTA V supplier catalog missing (HTTP 404)") from None
+                      raise
                   matches = [item["price_usd"] for item in rows if str(item[id_field]) == offer]
               if not matches:
                   raise SupplierOfferMissing("Supplier offer missing")
