@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.FAZERCARDS_AUTO_PUBLISH == 'true')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || vars.FAZERCARDS_AUTO_PUBLISH == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -25,20 +25,23 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Calculate prices
+      - name: Prepare site prices (content or refresh)
         env:
-          FAZERCARDS_API_KEY: ${{ secrets.FAZERCARDS_API_KEY }}
+          FAZER_MODE: ${{ github.event_name == 'push' && 'content' || 'refresh' }}
+          FAZERCARDS_API_KEY: ${{ github.event_name != 'push' && secrets.FAZERCARDS_API_KEY || '' }}
           FAZER_PREVIEW_DIR: ${{ runner.temp }}/fazer-price-preview
         run: |
           python3 - <<'PY'
           import csv
           import html
+          import hashlib
           import io
           import json
           import os
           import re
           import time
           from collections import defaultdict
+          from concurrent.futures import ThreadPoolExecutor
           from decimal import Decimal, ROUND_HALF_UP
           from functools import lru_cache
           from pathlib import Path
@@ -206,26 +209,160 @@ jobs:
               return text
 
 
+          SNAPSHOT_NAME = "fazercards-last-published.json"
+          LIVE_SITE = "https://topupmorocco.com/"
+          CONTENT = "Content only; last published price retained"
+          MISSING = "Supplier offer missing; last published price retained"
+          NEW = "Content only; new mapped offer uses repository price"
+          ACCEPTED = {"OK", CONTENT, MISSING, NEW}
+
+
+          def read_button_price(text, selector):
+              matches = []
+              for button in BUTTON.finditer(text):
+                  match = price_field(attributes(button), *selector)
+                  if match:
+                      price = match[0]
+                      shown = [int(m[2].replace(",", "")) for m in SHOW_PRICE.finditer(button["body"])]
+                      if price <= 0 or shown != [price]:
+                          raise ValueError("Order price and visible price disagree")
+                      matches.append(price)
+              if len(matches) != 1:
+                  raise ValueError("Page button missing or ambiguous")
+              return matches[0]
+
+
+          def mapping_key(row):
+              return tuple(row[:4])
+
+
+          def canonical_entries(entries):
+              return json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+          def make_snapshot(prices):
+              entries = [[*key, value] for key, value in sorted(prices.items())]
+              return {
+                  "schema": 1,
+                  "count": len(entries),
+                  "sha256": hashlib.sha256(canonical_entries(entries)).hexdigest(),
+                  "entries": entries,
+              }
+
+
+          def parse_snapshot(raw):
+              doc = json.loads(raw)
+              if not isinstance(doc, dict) or doc.get("schema") != 1:
+                  raise ValueError("Unknown last published price snapshot schema")
+              entries = doc.get("entries")
+              if not isinstance(entries, list) or not entries or type(doc.get("count")) is not int or len(entries) != doc["count"]:
+                  raise ValueError("Incomplete last published price snapshot")
+              if hashlib.sha256(canonical_entries(entries)).hexdigest() != doc.get("sha256"):
+                  raise ValueError("Last published price snapshot checksum mismatch")
+              prices = {}
+              for entry in entries:
+                  if (not isinstance(entry, list) or len(entry) != 5
+                          or not all(isinstance(v, str) for v in entry[:4])
+                          or type(entry[4]) is not int or entry[4] <= 0):
+                      raise ValueError("Invalid last published price entry")
+                  key = tuple(entry[:4])
+                  if key in prices:
+                      raise ValueError("Duplicate last published price entry")
+                  prices[key] = entry[4]
+              return prices
+
+
+          def fetch_live(path, allow_missing=False):
+              # Only the owner's already-published public storefront, never the supplier.
+              query = urlencode({"check": f'{os.environ.get("GITHUB_RUN_ID", "local")}-{os.environ.get("GITHUB_RUN_ATTEMPT", "1")}-{time.time_ns()}'})
+              url = LIVE_SITE + path + "?" + query
+              opener = build_opener(NoRedirect)
+              for attempt in range(3):
+                  try:
+                      req = Request(url, headers={"Accept": "application/json,text/html", "Cache-Control": "no-cache", "User-Agent": "TopUpMorocco-Publisher"})
+                      with opener.open(req, timeout=20) as stream:
+                          body = stream.read(2_000_001)
+                          if len(body) > 2_000_000:
+                              raise ValueError("Published price source exceeds size limit")
+                          return body
+                  except HTTPError as exc:
+                      if exc.code == 404 and allow_missing:
+                          return None
+                      if attempt == 2 or exc.code not in {429, 500, 502, 503, 504}:
+                          raise ValueError(f"Published price source HTTP {exc.code}: {path}") from None
+                  except (URLError, TimeoutError):
+                      if attempt == 2:
+                          raise ValueError(f"Published price source unavailable: {path}") from None
+                  time.sleep(2 ** attempt)
+              raise ValueError(f"Published price source unavailable: {path}")
+
+
+          def previous_prices(mapping):
+              raw = fetch_live(SNAPSHOT_NAME, allow_missing=True)
+              if raw is not None:
+                  return parse_snapshot(raw)
+              # One-time migration: the live Arabic/French pages are the authoritative
+              # already-published prices. Do not fall back to stale repository HTML.
+              pages = sorted({row[0] for row in mapping})
+              paths = [name for page in pages for name in (page, f"fr/{page}")]
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  docs = dict(zip(paths, pool.map(fetch_live, paths)))
+              texts = {name: body.decode("utf-8") for name, body in docs.items()}
+              prices = {}
+              for row in mapping:
+                  page, _, _, _, ar, fr = row
+                  values = [read_button_price(texts[filename], selector) for filename, selector in ((page, ar), (f"fr/{page}", fr))]
+                  if values[0] != values[1]:
+                      raise ValueError(f"Published AR/FR price mismatch: {page} / {ar[0]}")
+                  prices[mapping_key(row)] = values[0]
+              return prices
+
+
           def run(mapping, output):
               output.mkdir(exist_ok=True)
-              files, changed, rows = {}, set(), []
-              if not os.environ.get("FAZERCARDS_API_KEY", "").strip():
+              files, changed, rows, final_prices = {}, set(), [], {}
+              mode = os.environ["FAZER_MODE"]
+              if mode not in {"content", "refresh"}:
+                  raise SystemExit("Invalid publication mode")
+              if mode == "refresh" and not os.environ.get("FAZERCARDS_API_KEY", "").strip():
                   raise SystemExit("Missing repository secret FAZERCARDS_API_KEY")
-              for page, kind, category, offer, ar, fr in mapping:
+              if len({mapping_key(row) for row in mapping}) != len(mapping):
+                  raise SystemExit("Duplicate price mapping")
+              previous = previous_prices(mapping)
+              for row in mapping:
+                  page, kind, category, offer, ar, fr = row
+                  key = mapping_key(row)
                   try:
-                      new_price = sell_price(quote(kind, category, offer))
                       variants = ((page, ar), (f"fr/{page}", fr))
-                      pending, old_prices = {}, []
-                      for filename, (label, region, field) in variants:
+                      old_prices = []
+                      for filename, selector in variants:
                           if filename not in files:
                               files[filename] = (ROOT / filename).read_text(encoding="utf-8")
+                          old_prices.append(read_button_price(files[filename], selector))
+                      # A brand new mapping was not in the previous deployed snapshot.
+                      # Its own explicit, matching repository prices are safe to keep.
+                      if key not in previous:
+                          if old_prices[0] != old_prices[1]:
+                              raise ValueError("New mapped offer has mismatched repository prices")
+                          fallback = old_prices[0]
+                      else:
+                          fallback = previous[key]
+                      if mode == "content":
+                          new_price, status = fallback, CONTENT if key in previous else NEW
+                      else:
+                          try:
+                              new_price, status = sell_price(quote(kind, category, offer)), "OK"
+                          except SupplierOfferMissing:
+                              new_price, status = fallback, MISSING
+                      pending = {}
+                      for filename, (label, region, field) in variants:
                           pending[filename], old_price = edit_button(files[filename], label, region, field, new_price)
-                          old_prices.append(old_price)
+                          if read_button_price(pending[filename], (label, region, field)) != new_price:
+                              raise ValueError("Price validation failed after update")
                       changed.update(name for name in pending if pending[name] != files[name])
                       files.update(pending)
-                      rows.append((page, ar[0], offer, *old_prices, new_price, "OK"))
-                  except SupplierOfferMissing:
-                      rows.append((page, ar[0], offer, "", "", "", "Supplier offer missing; repository price retained"))
+                      final_prices[key] = new_price
+                      rows.append((page, ar[0], offer, *old_prices, new_price, status))
                   except (KeyError, ValueError, ArithmeticError, FileNotFoundError) as exc:
                       detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                       rows.append((page, ar[0], offer, "", "", "", detail))
@@ -236,12 +373,17 @@ jobs:
               with ZipFile(output / "topupmorocco-prices-preview.zip", "w", ZIP_DEFLATED) as archive:
                   for name in sorted(changed):
                       archive.writestr(name, update_price_range(files[name]))
-              success = sum(row[-1] == "OK" for row in rows)
-              retained = sum(row[-1] == "Supplier offer missing; repository price retained" for row in rows)
+              # Snapshot is published atomically with the actual pages, never an
+              # unvalidated draft. Stage refuses any unaccepted report row.
+              if len(final_prices) == len(mapping) and all(row[-1] in ACCEPTED for row in rows):
+                  (output / SNAPSHOT_NAME).write_text(json.dumps(make_snapshot(final_prices), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                  summary.write("### FazerCards price preview\n\n")
-                  summary.write(f"- Offers priced: {success} / {len(rows)}\n- Pages with price changes: {len(changed)}\n")
-                  summary.write(f"- Offers using repository prices: {retained}\n")
+                  summary.write(f"### Publication mode: {mode}\n\n")
+                  summary.write(f"- Fresh supplier prices: {sum(row[-1] == 'OK' for row in rows)} / {len(rows)}\n")
+                  summary.write(f"- Previously published prices retained: {sum(row[-1] in {CONTENT, MISSING} for row in rows)}\n")
+                  summary.write(f"- Newly mapped repository prices: {sum(row[-1] == NEW for row in rows)}\n")
+                  summary.write(f"- Errors: {sum(row[-1] not in ACCEPTED for row in rows)}\n")
+                  summary.write(f"- Pages with price changes: {len(changed)}\n")
                   summary.write("- Download the artifact for the full report.\n")
 
 
@@ -794,6 +936,8 @@ jobs:
           python3 - <<'PY'
           import csv
           import os
+          import hashlib
+          import json
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
 
@@ -801,10 +945,11 @@ jobs:
           site = Path(os.environ["FAZER_PAGES_DIR"])
           with (preview / "fazercards-price-preview.csv").open(encoding="utf-8-sig", newline="") as stream:
               rows = list(csv.DictReader(stream))
-          priced = [row for row in rows if row["Status"] == "OK"]
-          if not rows or any(
-              row["Status"] not in {"OK", "Supplier offer missing; repository price retained"} for row in rows
-          ):
+          accepted = {"OK", "Content only; last published price retained",
+                      "Supplier offer missing; last published price retained",
+                      "Content only; new mapped offer uses repository price"}
+          priced = [row for row in rows if row["Status"] in accepted]
+          if not rows or any(row["Status"] not in accepted for row in rows):
               raise SystemExit("Publication stopped: one or more offers could not be priced. See the report.")
           expected = {
               filename for row in priced
@@ -825,6 +970,13 @@ jobs:
                   target.write_bytes(bundle.read(name))
           if not (site / "index.html").is_file():
               raise SystemExit("Missing website home page.")
+          snapshot = preview / "fazercards-last-published.json"
+          doc = json.loads(snapshot.read_text(encoding="utf-8"))
+          entries = doc["entries"]
+          digest = hashlib.sha256(json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+          if doc["schema"] != 1 or doc["count"] != len(rows) or len(entries) != len(rows) or digest != doc["sha256"]:
+              raise SystemExit("Publication stopped: price snapshot is incomplete.")
+          (site / snapshot.name).write_bytes(snapshot.read_bytes())
           PY
 
       - name: Upload site to GitHub Pages
