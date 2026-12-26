@@ -67,6 +67,10 @@ jobs:
               pass
 
 
+          class SupplierCatalogMissing(SupplierOfferMissing):
+              pass
+
+
           def sell_price(usd):
               base = Decimal(str(usd)) * 11
               if not base.is_finite() or base <= 0:
@@ -123,14 +127,13 @@ jobs:
                   try:
                       rows = request(path, category, category_param)[collection]
                   except ValueError as exc:
-                      # This specific GTA V catalog returned HTTP 404 in report #105.
-                      # Retain its repository price until the supplier restores it.
-                      if (kind, category, offer) == (
-                          "game_keys",
-                          "grand_theft_auto_v_global",
-                          "grand_theft_auto_v_enhanced_great_white_shark_card",
-                      ) and str(exc) == "HTTP 404":
-                          raise SupplierOfferMissing("GTA V supplier catalog missing (HTTP 404)") from None
+                      # A mapped category can disappear temporarily from FazerCards.
+                      # A category-specific 404 is an unavailable catalog, not a new
+                      # quote. Keep the last published validated price for its offers.
+                      # Do not accept other HTTP errors, malformed responses, or 404s
+                      # on non-category endpoints (e.g. Telegram).
+                      if category and str(exc) == "HTTP 404":
+                          raise SupplierCatalogMissing("Supplier catalog missing (HTTP 404)") from None
                       raise
                   matches = [item["price_usd"] for item in rows if str(item[id_field]) == offer]
               if not matches:
@@ -213,8 +216,9 @@ jobs:
           LIVE_SITE = "https://topupmorocco.com/"
           CONTENT = "Content only; last published price retained"
           MISSING = "Supplier offer missing; last published price retained"
+          CATALOG_404 = "Supplier catalog missing (HTTP 404); last published price retained"
           NEW = "Content only; new mapped offer uses repository price"
-          ACCEPTED = {"OK", CONTENT, MISSING, NEW}
+          ACCEPTED = {"OK", CONTENT, MISSING, CATALOG_404, NEW}
 
 
           def read_button_price(text, selector):
@@ -352,6 +356,8 @@ jobs:
                       else:
                           try:
                               new_price, status = sell_price(quote(kind, category, offer)), "OK"
+                          except SupplierCatalogMissing:
+                              new_price, status = fallback, CATALOG_404
                           except SupplierOfferMissing:
                               new_price, status = fallback, MISSING
                       pending = {}
@@ -380,7 +386,8 @@ jobs:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                   summary.write(f"### Publication mode: {mode}\n\n")
                   summary.write(f"- Fresh supplier prices: {sum(row[-1] == 'OK' for row in rows)} / {len(rows)}\n")
-                  summary.write(f"- Previously published prices retained: {sum(row[-1] in {CONTENT, MISSING} for row in rows)}\n")
+                  summary.write(f"- Previously published prices retained: {sum(row[-1] in {CONTENT, MISSING, CATALOG_404} for row in rows)}\n")
+                  summary.write(f"- Catalog 404 offers retained: {sum(row[-1] == CATALOG_404 for row in rows)}\n")
                   summary.write(f"- Newly mapped repository prices: {sum(row[-1] == NEW for row in rows)}\n")
                   summary.write(f"- Errors: {sum(row[-1] not in ACCEPTED for row in rows)}\n")
                   summary.write(f"- Pages with price changes: {len(changed)}\n")
@@ -928,6 +935,7 @@ jobs:
 
       - name: Stage site for publication
         env:
+          FAZER_MODE: ${{ github.event_name == 'push' && 'content' || 'refresh' }}
           FAZER_PREVIEW_DIR: ${{ runner.temp }}/fazer-price-preview
           FAZER_PAGES_DIR: ${{ runner.temp }}/topupmorocco-pages
         run: |
@@ -947,10 +955,13 @@ jobs:
               rows = list(csv.DictReader(stream))
           accepted = {"OK", "Content only; last published price retained",
                       "Supplier offer missing; last published price retained",
+                      "Supplier catalog missing (HTTP 404); last published price retained",
                       "Content only; new mapped offer uses repository price"}
           priced = [row for row in rows if row["Status"] in accepted]
           if not rows or any(row["Status"] not in accepted for row in rows):
               raise SystemExit("Publication stopped: one or more offers could not be priced. See the report.")
+          if os.environ["FAZER_MODE"] == "refresh" and not any(row["Status"] == "OK" for row in rows):
+              raise SystemExit("Publication stopped: no fresh supplier quote was validated. Last published site retained.")
           expected = {
               filename for row in priced
               for filename, price in ((row["Page"], row["Old AR MAD"]), (f'fr/{row["Page"]}', row["Old FR MAD"]))
